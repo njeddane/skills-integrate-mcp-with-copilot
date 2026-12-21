@@ -5,11 +5,30 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
+from pydantic import BaseModel
+import logging
 import os
 from pathlib import Path
+
+if __package__:
+    from .auth import (
+        SESSION_COOKIE_NAME,
+        SESSION_TTL_SECONDS,
+        create_session,
+        get_session_username,
+        verify_teacher_credentials,
+    )
+else:
+    from auth import (
+        SESSION_COOKIE_NAME,
+        SESSION_TTL_SECONDS,
+        create_session,
+        get_session_username,
+        verify_teacher_credentials,
+    )
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
@@ -78,6 +97,26 @@ activities = {
 }
 
 
+APP_ENV = os.environ.get("APP_ENV", "development")
+COOKIE_SECURE = APP_ENV == "production"
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+def current_teacher(request: Request) -> str | None:
+    return get_session_username(request.cookies.get(SESSION_COOKIE_NAME))
+
+
+def require_teacher(request: Request) -> str:
+    username = current_teacher(request)
+    if username is None:
+        raise HTTPException(status_code=401, detail="Teacher login required")
+    return username
+
+
 @app.get("/")
 def root():
     return RedirectResponse(url="/static/index.html")
@@ -88,8 +127,63 @@ def get_activities():
     return activities
 
 
+@app.get("/auth/session")
+def get_auth_session(request: Request):
+    username = current_teacher(request)
+    return {"authenticated": username is not None, "username": username}
+
+
+@app.post("/auth/login")
+def login(credentials: LoginRequest):
+    try:
+        valid = verify_teacher_credentials(
+            credentials.username, credentials.password
+        )
+    except FileNotFoundError as error:
+        raise HTTPException(
+            status_code=503, detail="Teacher accounts are not configured"
+        ) from error
+    except (OSError, ValueError) as error:
+        logging.exception("Unable to read teacher account configuration")
+        raise HTTPException(
+            status_code=500, detail="Teacher account configuration is invalid"
+        ) from error
+
+    if not valid:
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    response = JSONResponse(
+        {"authenticated": True, "username": credentials.username}
+    )
+    response.set_cookie(
+        key=SESSION_COOKIE_NAME,
+        value=create_session(credentials.username),
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="strict",
+        path="/",
+    )
+    return response
+
+
+@app.post("/auth/logout")
+def logout():
+    response = JSONResponse({"authenticated": False})
+    response.delete_cookie(
+        key=SESSION_COOKIE_NAME,
+        httponly=True,
+        secure=COOKIE_SECURE,
+        samesite="strict",
+        path="/",
+    )
+    return response
+
+
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(
+    activity_name: str, email: str, _teacher: str = Depends(require_teacher)
+):
     """Sign up a student for an activity"""
     # Validate activity exists
     if activity_name not in activities:
@@ -111,7 +205,9 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(
+    activity_name: str, email: str, _teacher: str = Depends(require_teacher)
+):
     """Unregister a student from an activity"""
     # Validate activity exists
     if activity_name not in activities:
